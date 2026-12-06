@@ -1,0 +1,427 @@
+export const PRESENCE_ONLINE_WINDOW_MS = 60_000;
+export const PRESENCE_AWAY_WINDOW_MS = 60_000;
+export const PRESENCE_VISIBLE_WINDOW_MS =
+  PRESENCE_ONLINE_WINDOW_MS + PRESENCE_AWAY_WINDOW_MS;
+export const PRESENCE_HEARTBEAT_MS = 20_000;
+export const TYPING_TTL_MS = 7_000;
+export const TYPING_THROTTLE_MS = 4_000;
+export const TYPING_IDLE_STOP_MS = 2_500;
+
+export type PresenceStatus = "online" | "away" | "offline";
+export type ActivePresenceStatus = Exclude<PresenceStatus, "offline">;
+
+export interface PresenceMember {
+  id: string;
+  name: string;
+  username?: string | null;
+  image?: string | null;
+  avatarImageUrl?: string | null;
+  gravatarUrl?: string | null;
+  isMobile?: boolean;
+  lastSeenAt?: string | Date | number;
+  status?: PresenceStatus;
+  meta?: Record<string, unknown>;
+}
+
+export interface PresenceEntry {
+  id: string;
+  status: ActivePresenceStatus;
+  isMobile?: boolean;
+}
+
+export interface PresenceSnapshot<TMember extends PresenceMember = PresenceMember> {
+  members: TMember[];
+  presence: PresenceEntry[];
+  count: number;
+}
+
+export interface ChannelPresenceSnapshot<
+  TMember extends PresenceMember = PresenceMember,
+> {
+  channelId: string;
+  members: TMember[];
+  count: number;
+}
+
+export interface TypingEntry {
+  channelId?: string;
+  userId: string;
+  userName?: string;
+  typingAt?: string | Date | number;
+  expiresAt?: string | Date | number;
+}
+
+export interface TypingUpdate {
+  channelId: string;
+  typing: TypingEntry[];
+}
+
+export interface DerivePresenceStatusOptions {
+  now?: Date | number;
+  onlineWindowMs?: number;
+  awayWindowMs?: number;
+}
+
+function toTimestampMs(value: Date | string | number | null | undefined): number | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Derives `"online" | "away" | "offline"` from a member's `lastSeenAt`
+ * timestamp and optional explicit `forcedAway` / `status` hint.
+ */
+export function derivePresenceStatus(
+  input: {
+    lastSeenAt?: Date | string | number | null;
+    forcedAway?: boolean;
+    status?: PresenceStatus;
+  },
+  options: DerivePresenceStatusOptions = {},
+): PresenceStatus {
+  const {
+    now = Date.now(),
+    onlineWindowMs = PRESENCE_ONLINE_WINDOW_MS,
+    awayWindowMs = PRESENCE_AWAY_WINDOW_MS,
+  } = options;
+
+  const nowMs = toTimestampMs(now) ?? Date.now();
+  const seenMs = toTimestampMs(input.lastSeenAt);
+
+  if (seenMs === null) {
+    return input.status ?? "offline";
+  }
+
+  const age = Math.max(0, nowMs - seenMs);
+  const visibleWindowMs = onlineWindowMs + Math.max(0, awayWindowMs);
+
+  if (age >= visibleWindowMs) {
+    return "offline";
+  }
+
+  if (input.forcedAway || input.status === "away") {
+    return "away";
+  }
+
+  if (age < onlineWindowMs) {
+    return "online";
+  }
+
+  return awayWindowMs > 0 ? "away" : "offline";
+}
+
+function compareMembers(a: PresenceMember, b: PresenceMember): number {
+  return (
+    a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
+function sameMember(a: PresenceMember, b: PresenceMember): boolean {
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.status === b.status &&
+    a.isMobile === b.isMobile &&
+    a.username === b.username &&
+    a.image === b.image &&
+    a.avatarImageUrl === b.avatarImageUrl &&
+    a.gravatarUrl === b.gravatarUrl
+  );
+}
+
+/**
+ * Deterministically sorts and structurally stabilizes a member presence
+ * snapshot so React consumers keep referential equality when nothing changed.
+ */
+export function mergePresenceSnapshot<T extends PresenceMember>(
+  previous: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const byId = new Map<string, T>();
+  for (const member of incoming) {
+    if (!member || !member.id) {
+      continue;
+    }
+    byId.set(member.id, member);
+  }
+
+  const sorted = Array.from(byId.values()).sort(compareMembers);
+
+  if (
+    previous.length === sorted.length &&
+    previous.every((prevMember, index) => {
+      const nextMember = sorted[index];
+      return nextMember !== undefined && sameMember(prevMember, nextMember);
+    })
+  ) {
+    return previous as T[];
+  }
+
+  return sorted;
+}
+
+/**
+ * Stabilizes compact presence entry arrays (`{ id, status, isMobile }`).
+ */
+export function stabilizePresenceEntries<T extends PresenceEntry>(
+  previous: readonly T[],
+  incoming: readonly T[],
+): T[] {
+  const byId = new Map<string, T>();
+  for (const entry of incoming) {
+    if (!entry || !entry.id) {
+      continue;
+    }
+    byId.set(entry.id, entry);
+  }
+  const sorted = Array.from(byId.values()).sort((a, b) =>
+    a.id.localeCompare(b.id),
+  );
+
+  if (
+    previous.length === sorted.length &&
+    previous.every((prev, index) => {
+      const next = sorted[index];
+      return (
+        next !== undefined &&
+        prev.id === next.id &&
+        prev.status === next.status &&
+        prev.isMobile === next.isMobile
+      );
+    })
+  ) {
+    return previous as T[];
+  }
+  return sorted;
+}
+
+export interface PruneExpiredTypersOptions {
+  now?: Date | number;
+  ttlMs?: number;
+  excludeUserIds?: readonly string[];
+}
+
+export function getTyperExpiryMs(
+  entry: Pick<TypingEntry, "typingAt" | "expiresAt">,
+  ttlMs: number = TYPING_TTL_MS,
+): number | null {
+  const explicit = toTimestampMs(entry.expiresAt);
+  if (explicit !== null) {
+    return explicit;
+  }
+  const started = toTimestampMs(entry.typingAt);
+  if (started !== null) {
+    return started + ttlMs;
+  }
+  return null;
+}
+
+/**
+ * Removes expired and excluded typing entries and deduplicates by `userId`,
+ * preserving the freshest expiry per user.
+ */
+export function pruneExpiredTypers<T extends TypingEntry>(
+  typers: readonly T[],
+  options: PruneExpiredTypersOptions = {},
+): T[] {
+  const { now = Date.now(), ttlMs = TYPING_TTL_MS, excludeUserIds } = options;
+  const nowMs = toTimestampMs(now) ?? Date.now();
+  const excluded = excludeUserIds ? new Set(excludeUserIds) : null;
+  const freshest = new Map<string, { entry: T; expiry: number }>();
+
+  for (const entry of typers) {
+    if (!entry || !entry.userId) {
+      continue;
+    }
+    if (excluded?.has(entry.userId)) {
+      continue;
+    }
+    const expiry = getTyperExpiryMs(entry, ttlMs);
+    // Keep entries with no timestamp only if explicitly passed without TTL metadata.
+    const effectiveExpiry = expiry ?? nowMs + ttlMs;
+    if (effectiveExpiry <= nowMs) {
+      continue;
+    }
+    const existing = freshest.get(entry.userId);
+    if (!existing || effectiveExpiry > existing.expiry) {
+      freshest.set(entry.userId, { entry, expiry: effectiveExpiry });
+    }
+  }
+
+  return Array.from(freshest.values())
+    .map((item) => item.entry)
+    .sort((a, b) =>
+      (a.userName ?? a.userId).localeCompare(b.userName ?? b.userId, undefined, {
+        sensitivity: "base",
+      }),
+    );
+}
+
+export interface FormatTypingTextOptions {
+  maxNames?: number;
+  fallbackName?: string;
+}
+
+export function formatTypingIndicatorText(
+  typers: readonly Pick<TypingEntry, "userId" | "userName">[],
+  options: FormatTypingTextOptions = {},
+): string {
+  const { maxNames = 3, fallbackName = "Someone" } = options;
+  if (typers.length === 0) {
+    return "";
+  }
+
+  const names = typers.map((t) => {
+    const trimmed = t.userName?.trim();
+    return trimmed && trimmed.length > 0 ? trimmed : fallbackName;
+  });
+
+  if (names.length === 1) {
+    return `${names[0]} is typing...`;
+  }
+  if (names.length === 2) {
+    return `${names[0]} and ${names[1]} are typing...`;
+  }
+  if (names.length <= maxNames) {
+    const head = names.slice(0, -1).join(", ");
+    const tail = names[names.length - 1];
+    return `${head}, and ${tail} are typing...`;
+  }
+  const visibleCount = Math.max(1, maxNames - 1);
+  const shown = names.slice(0, visibleCount).join(", ");
+  const remaining = names.length - visibleCount;
+  return `${shown}, and ${remaining} ${remaining === 1 ? "other" : "others"} are typing...`;
+}
+
+export function resolveMemberAvatarUrl(
+  member: Pick<PresenceMember, "avatarImageUrl" | "image" | "gravatarUrl">,
+): string | null {
+  const candidates = [member.avatarImageUrl, member.image, member.gravatarUrl];
+  for (const url of candidates) {
+    if (typeof url === "string" && url.trim().length > 0) {
+      return url.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Builds a stream URL compatible with `laravel-go-presence` query parameters:
+ * `?channel=...&channelOnly=true&exclude=a,b`.
+ */
+export function buildPresenceStreamUrl(
+  baseUrl: string,
+  params: {
+    channels?: readonly string[];
+    channelOnly?: boolean;
+    exclude?: readonly string[];
+  } = {},
+): string {
+  const queryParts: string[] = [];
+  if (params.channels) {
+    for (const ch of params.channels) {
+      if (ch.trim()) {
+        queryParts.push(`channel=${encodeURIComponent(ch.trim())}`);
+      }
+    }
+  }
+  if (params.channelOnly) {
+    queryParts.push("channelOnly=true");
+  }
+  if (params.exclude && params.exclude.length > 0) {
+    const cleaned = params.exclude.map((id) => id.trim()).filter(Boolean);
+    if (cleaned.length > 0) {
+      queryParts.push(`exclude=${encodeURIComponent(cleaned.join(","))}`);
+    }
+  }
+  if (queryParts.length === 0) {
+    return baseUrl;
+  }
+  const separator = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${separator}${queryParts.join("&")}`;
+}
+
+export interface TypingBroadcaster {
+  update: (hasText: boolean) => void;
+  stop: () => void;
+}
+
+/**
+ * Serialized, throttled typing broadcaster. Ensures an older `typing: true`
+ * network request cannot resolve after a subsequent `typing: false`.
+ */
+export function createTypingBroadcaster(
+  send: (typing: boolean) => Promise<unknown> | unknown,
+  options: {
+    throttleMs?: number;
+    idleStopMs?: number;
+  } = {},
+): TypingBroadcaster {
+  const {
+    throttleMs = TYPING_THROTTLE_MS,
+    idleStopMs = TYPING_IDLE_STOP_MS,
+  } = options;
+
+  let active = false;
+  let throttleTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let pending: Promise<void> = Promise.resolve();
+
+  const publish = (typing: boolean) => {
+    const previous = pending;
+    pending = (async () => {
+      await previous;
+      try {
+        await send(typing);
+      } catch {
+        // Typing indicators are best-effort; server TTL cleans up stale state.
+      }
+    })();
+  };
+
+  const stop = () => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    if (throttleTimer !== undefined) {
+      clearTimeout(throttleTimer);
+      throttleTimer = undefined;
+    }
+    if (active) {
+      active = false;
+      publish(false);
+    }
+  };
+
+  const update = (hasText: boolean) => {
+    if (!hasText) {
+      stop();
+      return;
+    }
+    if (throttleTimer === undefined) {
+      active = true;
+      publish(true);
+      throttleTimer = setTimeout(() => {
+        throttleTimer = undefined;
+      }, throttleMs);
+    }
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+    }
+    idleTimer = setTimeout(stop, idleStopMs);
+  };
+
+  return { update, stop };
+}
