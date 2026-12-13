@@ -1,6 +1,6 @@
 {
   "name": "@kitze/presence-react",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency React 19 SSE and heartbeat presence hooks, online/away/offline status dots, live member avatar piles, and channel/DM typing indicators",
   "type": "module",
   "sideEffects": false,

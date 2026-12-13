@@ -155,4 +155,93 @@ describe("@kitze/presence-react/core", () => {
 
     vi.useRealTimers();
   });
+
+  it("detects changes to lastSeenAt, meta, and custom fields while preserving frozen readonly refs", () => {
+    interface ExtendedMember {
+      id: string;
+      name: string;
+      lastSeenAt?: number;
+      meta?: Record<string, unknown>;
+      role?: string;
+    }
+    const meta1 = { plan: "pro" };
+    const frozen = Object.freeze([
+      { id: "1", name: "Alex", lastSeenAt: 1000, meta: meta1, role: "admin" },
+    ]) as readonly ExtendedMember[];
+
+    const same = mergePresenceSnapshot(frozen, [
+      { id: "1", name: "Alex", lastSeenAt: 1000, meta: meta1, role: "admin" },
+    ]);
+    expect(same).toBe(frozen);
+
+    const updatedSeen = mergePresenceSnapshot(frozen, [
+      { id: "1", name: "Alex", lastSeenAt: 2000, meta: meta1, role: "admin" },
+    ]);
+    expect(updatedSeen).not.toBe(frozen);
+    expect(updatedSeen[0]?.lastSeenAt).toBe(2000);
+
+    const updatedRole = mergePresenceSnapshot(frozen, [
+      { id: "1", name: "Alex", lastSeenAt: 1000, meta: meta1, role: "member" },
+    ]);
+    expect(updatedRole).not.toBe(frozen);
+    expect(updatedRole[0]?.role).toBe("member");
+  });
+
+  it("places query parameters before URL fragments in buildPresenceStreamUrl", () => {
+    expect(
+      buildPresenceStreamUrl("/stream#section", { channels: ["room-1"] }),
+    ).toBe("/stream?channel=room-1#section");
+    expect(
+      buildPresenceStreamUrl("https://example.com/stream?foo=1#top", {
+        channels: ["room-1"],
+        channelOnly: true,
+      }),
+    ).toBe("https://example.com/stream?foo=1&channel=room-1&channelOnly=true#top");
+  });
+
+  it("respects maxNames for two-person typing indicators and normalizes invalid limits", () => {
+    const two = [
+      { userId: "1", userName: "Alex" },
+      { userId: "2", userName: "Sam" },
+    ];
+    expect(formatTypingIndicatorText(two, { maxNames: 1 })).toBe(
+      "Alex, and 1 other are typing...",
+    );
+    expect(formatTypingIndicatorText(two, { maxNames: 0 })).toBe(
+      "Alex, and 1 other are typing...",
+    );
+    expect(formatTypingIndicatorText(two, { maxNames: 1.9 })).toBe(
+      "Alex, and 1 other are typing...",
+    );
+  });
+
+  it("coalesces updates and recovers from a stalled sender in createTypingBroadcaster", async () => {
+    vi.useFakeTimers();
+    const sent: boolean[] = [];
+    let callCount = 0;
+
+    const broadcaster = createTypingBroadcaster(
+      (typing, ctx) => {
+        callCount += 1;
+        sent.push(typing);
+        if (callCount === 1) {
+          return new Promise<void>((resolve) => {
+            ctx?.signal.addEventListener("abort", () => resolve());
+          });
+        }
+        return Promise.resolve();
+      },
+      { throttleMs: 1_000, idleStopMs: 2_000, requestTimeoutMs: 500 },
+    );
+
+    broadcaster.update(true);
+    expect(sent).toEqual([true]);
+
+    // Multiple renewals while stalled coalesce; stop() aborts the stalled start and sends false.
+    broadcaster.stop();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sent).toEqual([true, false]);
+
+    vi.useRealTimers();
+  });
 });

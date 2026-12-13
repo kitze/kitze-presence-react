@@ -66,6 +66,37 @@ export interface UsePresenceStreamReturn<
   reconnect: () => void;
 }
 
+interface StreamSnapshotState<TMember extends PresenceMember> {
+  key: string;
+  members: TMember[];
+  presence: PresenceEntry[];
+  count: number;
+  channelMap: Record<string, TMember[]>;
+  typingByChannel: Record<string, TypingEntry[]>;
+}
+
+const EMPTY_MEMBERS: never[] = [];
+const EMPTY_PRESENCE: PresenceEntry[] = [];
+const EMPTY_CHANNELS: Record<string, never[]> = {};
+const EMPTY_TYPING: Record<string, TypingEntry[]> = {};
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function createEmptySnapshotState<TMember extends PresenceMember>(
+  key: string,
+): StreamSnapshotState<TMember> {
+  return {
+    key,
+    members: [],
+    presence: [],
+    count: 0,
+    channelMap: {},
+    typingByChannel: {},
+  };
+}
+
 /**
  * Pure `EventSource` SSE presence stream hook with exponential backoff
  * reconnects and structural snapshot merging. Pairs 1:1 with
@@ -95,13 +126,28 @@ export function usePresenceStream<
     onError,
   } = options;
 
-  const [members, setMembers] = useState<TMember[]>([]);
-  const [presence, setPresence] = useState<PresenceEntry[]>([]);
-  const [count, setCount] = useState(0);
-  const [channelMap, setChannelMap] = useState<Record<string, TMember[]>>({});
-  const [typingByChannel, setTypingByChannel] = useState<
-    Record<string, TypingEntry[]>
-  >({});
+  const channelsKey = channels?.join("\0") ?? "";
+  const excludeKey = exclude?.join("\0") ?? "";
+
+  const streamUrl = useMemo(
+    () =>
+      buildPresenceStreamUrl(url, {
+        channels: channelsKey ? channelsKey.split("\0") : undefined,
+        channelOnly,
+        exclude: excludeKey ? excludeKey.split("\0") : undefined,
+      }),
+    [url, channelsKey, channelOnly, excludeKey],
+  );
+
+  const subscriptionKey = enabled
+    ? `${streamUrl}\0${withCredentials ? "1" : "0"}`
+    : "";
+
+  const [snapshotState, setSnapshotState] = useState<
+    StreamSnapshotState<TMember>
+  >(() => createEmptySnapshotState<TMember>(subscriptionKey));
+  const snapshotStateRef = useRef(snapshotState);
+  snapshotStateRef.current = snapshotState;
   const [status, setStatus] = useState<PresenceStreamStatus>(
     enabled ? "connecting" : "idle",
   );
@@ -124,27 +170,28 @@ export function usePresenceStream<
     eventSourceFactory,
   };
 
-  const channelsKey = channels?.join("\0") ?? "";
-  const excludeKey = exclude?.join("\0") ?? "";
-
-  const streamUrl = useMemo(
-    () =>
-      buildPresenceStreamUrl(url, {
-        channels: channelsKey ? channelsKey.split("\0") : undefined,
-        channelOnly,
-        exclude: excludeKey ? excludeKey.split("\0") : undefined,
-      }),
-    [url, channelsKey, channelOnly, excludeKey],
-  );
+  const hasFactory =
+    Boolean(eventSourceFactory) || typeof EventSource !== "undefined";
 
   const reconnectNow = useCallback(() => {
     setRetryCount(0);
     setGeneration((value) => value + 1);
   }, []);
 
+  // Reset stored state when subscription identity changes or hook is disabled
+  // (preserving snapshots across intentional reconnects of the same subscription).
+  useEffect(() => {
+    setSnapshotState((current) =>
+      current.key === subscriptionKey
+        ? current
+        : createEmptySnapshotState<TMember>(subscriptionKey),
+    );
+  }, [subscriptionKey]);
+
   useEffect(() => {
     if (!enabled) {
       setStatus("idle");
+      setRetryCount(0);
       setError(null);
       return;
     }
@@ -156,118 +203,263 @@ export function usePresenceStream<
         : null);
 
     if (!factory) {
+      setStatus("closed");
+      setError(new Event("error"));
       return;
     }
 
     let disposed = false;
     let activeSource: EventSource | null = null;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let attempts = 0;
+    let stabilityTimer: ReturnType<typeof setTimeout> | undefined;
+    let backoffAttempts = 0;
+
+    const clearStabilityTimer = () => {
+      if (stabilityTimer !== undefined) {
+        clearTimeout(stabilityTimer);
+        stabilityTimer = undefined;
+      }
+    };
+
+    const markStable = () => {
+      clearStabilityTimer();
+      backoffAttempts = 0;
+    };
 
     const handlePresencePayload = (rawData: string) => {
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(rawData) as Partial<PresenceSnapshot<TMember>> & {
-          snapshot?: Partial<PresenceSnapshot<TMember>>;
-        };
-        const payload = parsed.snapshot ?? parsed;
-        const incomingMembers = Array.isArray(payload.members)
-          ? payload.members
-          : [];
-        const incomingPresence = Array.isArray(payload.presence)
-          ? payload.presence
-          : [];
-        const nextCount =
-          typeof payload.count === "number"
-            ? payload.count
-            : incomingMembers.length;
-
-        setMembers((current) => mergePresenceSnapshot(current, incomingMembers));
-        setPresence((current) =>
-          stabilizePresenceEntries(current, incomingPresence),
-        );
-        setCount(nextCount);
-
-        callbacksRef.current.onSnapshot?.({
-          members: incomingMembers,
-          presence: incomingPresence,
-          count: nextCount,
-        });
+        parsed = JSON.parse(rawData);
       } catch {
-        // Ignore malformed single frame; next snapshot reconciles cleanly.
+        return;
       }
+      if (!isPlainRecord(parsed)) {
+        return;
+      }
+      const payload = isPlainRecord(parsed.snapshot) ? parsed.snapshot : parsed;
+      const hasMembers = Array.isArray(payload.members);
+      const hasPresence = Array.isArray(payload.presence);
+      if (!hasMembers && !hasPresence) {
+        return;
+      }
+
+      markStable();
+
+      const incomingMembers = hasMembers
+        ? (payload.members as TMember[])
+        : undefined;
+      const incomingPresence = hasPresence
+        ? (payload.presence as PresenceEntry[])
+        : undefined;
+      const explicitCount =
+        typeof payload.count === "number" ? payload.count : undefined;
+
+      const baseRef =
+        snapshotStateRef.current.key === subscriptionKey
+          ? snapshotStateRef.current
+          : createEmptySnapshotState<TMember>(subscriptionKey);
+      const callbackMembers = incomingMembers ?? baseRef.members;
+      const callbackPresence = incomingPresence ?? baseRef.presence;
+      const callbackCount =
+        explicitCount !== undefined
+          ? explicitCount
+          : incomingMembers
+            ? incomingMembers.length
+            : baseRef.count;
+
+      setSnapshotState((current) => {
+        const base =
+          current.key === subscriptionKey
+            ? current
+            : createEmptySnapshotState<TMember>(subscriptionKey);
+        const nextMembers = incomingMembers
+          ? mergePresenceSnapshot(base.members, incomingMembers)
+          : base.members;
+        const nextPresence = incomingPresence
+          ? stabilizePresenceEntries(base.presence, incomingPresence)
+          : base.presence;
+        const nextCount =
+          explicitCount !== undefined
+            ? explicitCount
+            : incomingMembers
+              ? incomingMembers.length
+              : base.count;
+
+        if (
+          current.key === subscriptionKey &&
+          nextMembers === base.members &&
+          nextPresence === base.presence &&
+          nextCount === base.count
+        ) {
+          return current;
+        }
+        return {
+          ...base,
+          members: nextMembers,
+          presence: nextPresence,
+          count: nextCount,
+        };
+      });
+
+      callbacksRef.current.onSnapshot?.({
+        members: callbackMembers,
+        presence: callbackPresence,
+        count: callbackCount,
+      });
     };
 
     const handleChannelPresencePayload = (rawData: string) => {
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(rawData) as Partial<
-          ChannelPresenceSnapshot<TMember>
-        >;
-        if (!parsed.channelId) {
-          return;
-        }
-        const incomingMembers = Array.isArray(parsed.members)
-          ? parsed.members
-          : [];
-        const channelId = parsed.channelId;
-        setChannelMap((current) => {
-          const prev = current[channelId] ?? [];
-          const next = mergePresenceSnapshot(prev, incomingMembers);
-          if (next === prev && current[channelId] !== undefined) {
-            return current;
-          }
-          return { ...current, [channelId]: next };
-        });
-        callbacksRef.current.onChannelSnapshot?.({
-          channelId,
-          members: incomingMembers,
-          count:
-            typeof parsed.count === "number"
-              ? parsed.count
-              : incomingMembers.length,
-        });
+        parsed = JSON.parse(rawData);
       } catch {
-        // Ignore malformed frame.
+        return;
       }
+      if (
+        !isPlainRecord(parsed) ||
+        typeof parsed.channelId !== "string" ||
+        parsed.channelId.length === 0 ||
+        !Array.isArray(parsed.members)
+      ) {
+        return;
+      }
+
+      markStable();
+
+      const channelId = parsed.channelId;
+      const incomingMembers = parsed.members as TMember[];
+      const nextCount =
+        typeof parsed.count === "number"
+          ? parsed.count
+          : incomingMembers.length;
+
+      setSnapshotState((current) => {
+        const base =
+          current.key === subscriptionKey
+            ? current
+            : createEmptySnapshotState<TMember>(subscriptionKey);
+        const prev = base.channelMap[channelId] ?? [];
+        const next = mergePresenceSnapshot(prev, incomingMembers);
+        if (
+          current.key === subscriptionKey &&
+          next === prev &&
+          base.channelMap[channelId] !== undefined
+        ) {
+          return current;
+        }
+        return {
+          ...base,
+          channelMap: { ...base.channelMap, [channelId]: next },
+        };
+      });
+
+      callbacksRef.current.onChannelSnapshot?.({
+        channelId,
+        members: incomingMembers,
+        count: nextCount,
+      });
     };
 
     const handleTypingPayload = (rawData: string) => {
+      let parsed: unknown;
       try {
-        const parsed = JSON.parse(rawData) as Partial<TypingUpdate>;
-        if (!parsed.channelId) {
-          return;
-        }
-        const entries = Array.isArray(parsed.typing) ? parsed.typing : [];
-        const channelId = parsed.channelId;
-        setTypingByChannel((current) => ({
-          ...current,
-          [channelId]: entries,
-        }));
-        callbacksRef.current.onTypingUpdate?.({
-          channelId,
-          typing: entries,
-        });
+        parsed = JSON.parse(rawData);
       } catch {
-        // Ignore malformed frame.
+        return;
       }
+      if (
+        !isPlainRecord(parsed) ||
+        typeof parsed.channelId !== "string" ||
+        parsed.channelId.length === 0 ||
+        !Array.isArray(parsed.typing)
+      ) {
+        return;
+      }
+
+      markStable();
+
+      const channelId = parsed.channelId;
+      const entries = parsed.typing as TypingEntry[];
+
+      setSnapshotState((current) => {
+        const base =
+          current.key === subscriptionKey
+            ? current
+            : createEmptySnapshotState<TMember>(subscriptionKey);
+        return {
+          ...base,
+          typingByChannel: {
+            ...base.typingByChannel,
+            [channelId]: entries,
+          },
+        };
+      });
+
+      callbacksRef.current.onTypingUpdate?.({
+        channelId,
+        typing: entries,
+      });
+    };
+
+    const handleConnectionFailure = (event: Event, source: EventSource | null) => {
+      clearStabilityTimer();
+      if (source) {
+        try {
+          source.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      activeSource = null;
+      setError(event);
+
+      if (!shouldReconnect || backoffAttempts >= maxRetries) {
+        setStatus("closed");
+      } else {
+        backoffAttempts += 1;
+        setRetryCount(backoffAttempts);
+        setStatus("reconnecting");
+        const delay = Math.min(
+          maxRetryMs,
+          initialRetryMs * Math.pow(2, backoffAttempts - 1),
+        );
+        retryTimer = setTimeout(connect, delay);
+      }
+
+      callbacksRef.current.onError?.(event);
     };
 
     const connect = () => {
       if (disposed) {
         return;
       }
-      setStatus(attempts > 0 ? "reconnecting" : "connecting");
+      setStatus(backoffAttempts > 0 ? "reconnecting" : "connecting");
 
-      const source = factory(streamUrl, { withCredentials });
+      let source: EventSource;
+      try {
+        source = factory(streamUrl, { withCredentials });
+      } catch {
+        handleConnectionFailure(new Event("error"), null);
+        return;
+      }
       activeSource = source;
 
       const onOpen = () => {
         if (disposed || activeSource !== source) {
           return;
         }
-        attempts = 0;
         setRetryCount(0);
         setError(null);
         setStatus("open");
+        clearStabilityTimer();
+        // Reset backoff only after the stream remains open long enough to prove stability
+        // (or upon receiving a valid snapshot).
+        const stabilityWindowMs = Math.max(1_000, initialRetryMs);
+        stabilityTimer = setTimeout(() => {
+          if (!disposed && activeSource === source) {
+            backoffAttempts = 0;
+          }
+        }, stabilityWindowMs);
       };
 
       const onPresenceEvent = (event: Event) => {
@@ -304,26 +496,7 @@ export function usePresenceStream<
         if (disposed || activeSource !== source) {
           return;
         }
-        setError(event);
-        callbacksRef.current.onError?.(event);
-
-        // Close the current EventSource and manage deterministic backoff.
-        source.close();
-        activeSource = null;
-
-        if (!shouldReconnect || attempts >= maxRetries) {
-          setStatus("closed");
-          return;
-        }
-
-        attempts += 1;
-        setRetryCount(attempts);
-        setStatus("reconnecting");
-        const delay = Math.min(
-          maxRetryMs,
-          initialRetryMs * Math.pow(2, attempts - 1),
-        );
-        retryTimer = setTimeout(connect, delay);
+        handleConnectionFailure(event, source);
       };
 
       source.addEventListener("open", onOpen);
@@ -338,31 +511,43 @@ export function usePresenceStream<
 
     return () => {
       disposed = true;
+      clearStabilityTimer();
       if (retryTimer !== undefined) {
         clearTimeout(retryTimer);
       }
       if (activeSource) {
-        activeSource.close();
+        try {
+          activeSource.close();
+        } catch {
+          // ignore
+        }
         activeSource = null;
       }
     };
   }, [
     enabled,
     streamUrl,
+    subscriptionKey,
     withCredentials,
     shouldReconnect,
     initialRetryMs,
     maxRetryMs,
     maxRetries,
     generation,
+    hasFactory,
   ]);
 
+  const activeData =
+    enabled && snapshotState.key === subscriptionKey ? snapshotState : null;
+
   return {
-    members: enabled ? members : [],
-    presence: enabled ? presence : [],
-    count: enabled ? count : 0,
-    channels: enabled ? channelMap : {},
-    typingByChannel: enabled ? typingByChannel : {},
+    members: activeData ? activeData.members : (EMPTY_MEMBERS as TMember[]),
+    presence: activeData ? activeData.presence : EMPTY_PRESENCE,
+    count: activeData ? activeData.count : 0,
+    channels: activeData
+      ? activeData.channelMap
+      : (EMPTY_CHANNELS as Record<string, TMember[]>),
+    typingByChannel: activeData ? activeData.typingByChannel : EMPTY_TYPING,
     status,
     connected: enabled && status === "open",
     retryCount,

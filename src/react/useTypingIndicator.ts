@@ -59,6 +59,17 @@ export interface UseTypingIndicatorReturn {
   pushTyper: (entry: TypingEntry) => void;
 }
 
+interface SenderConfig {
+  readonly channelId?: string;
+  readonly url?: string;
+  onTypingChange?: (typing: boolean) => Promise<unknown> | unknown;
+  headers?: Record<string, string> | (() => Record<string, string>);
+  credentials: RequestCredentials;
+  fetchFn?: typeof fetch;
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /**
  * Throttled typing broadcaster + auto-expiring active typers state for DMs and channels.
  */
@@ -81,64 +92,110 @@ export function useTypingIndicator(
     enabled = true,
   } = options;
 
-  const [internalTypers, setInternalTypers] = useState<TypingEntry[]>([]);
+  // Scope uncontrolled state to channelId so switching conversations clears immediately.
+  const [internalState, setInternalState] = useState<{
+    channelId: string | undefined;
+    entries: TypingEntry[];
+  }>({ channelId, entries: [] });
   const [, setTick] = useState(0);
 
-  const senderRef = useRef({
-    channelId,
+  // Track stable synthetic receipt expiries for timestamp-less entries (both controlled & uncontrolled).
+  const syntheticExpiryRef = useRef<{
+    channelId: string | undefined;
+    map: Map<string, number>;
+  }>({ channelId, map: new Map() });
+
+  if (syntheticExpiryRef.current.channelId !== channelId) {
+    syntheticExpiryRef.current = { channelId, map: new Map() };
+  }
+
+  const internalTypers =
+    internalState.channelId === channelId ? internalState.entries : [];
+
+  useEffect(() => {
+    setInternalState((prev) =>
+      prev.channelId === channelId ? prev : { channelId, entries: [] },
+    );
+  }, [channelId]);
+
+  const initialSenderRef = useRef({
     onTypingChange,
-    url,
     headers,
     credentials,
     fetchFn,
   });
-  senderRef.current = {
-    channelId,
+  initialSenderRef.current = {
     onTypingChange,
-    url,
     headers,
     credentials,
     fetchFn,
   };
 
-  const broadcaster = useMemo(
-    () =>
-      createTypingBroadcaster(
-        async (typing) => {
-          if (senderRef.current.onTypingChange) {
-            await senderRef.current.onTypingChange(typing);
-            return;
-          }
-          if (!senderRef.current.url) {
-            return;
-          }
-          const f = senderRef.current.fetchFn ?? globalThis.fetch;
-          if (typeof f !== "function") {
-            return;
-          }
-          const resolvedHeaders =
-            typeof senderRef.current.headers === "function"
-              ? senderRef.current.headers()
-              : (senderRef.current.headers ?? {});
-          await f(senderRef.current.url, {
-            method: "POST",
-            credentials: senderRef.current.credentials,
-            headers: {
-              "Content-Type": "application/json",
-              ...resolvedHeaders,
-            },
-            body: JSON.stringify({
-              ...(senderRef.current.channelId
-                ? { channelId: senderRef.current.channelId }
-                : {}),
-              typing,
-            }),
-          });
-        },
-        { throttleMs, idleStopMs },
-      ),
-    [channelId, throttleMs, idleStopMs],
-  );
+  // Each broadcaster owns its own generation-local sender config locked to (channelId, url),
+  // so a retired broadcaster flushing stop() can never deliver to a newly selected conversation.
+  const broadcasterBundle = useMemo(() => {
+    const config: SenderConfig = {
+      channelId,
+      url,
+      onTypingChange: initialSenderRef.current.onTypingChange,
+      headers: initialSenderRef.current.headers,
+      credentials: initialSenderRef.current.credentials,
+      fetchFn: initialSenderRef.current.fetchFn,
+    };
+
+    const broadcaster = createTypingBroadcaster(
+      async (typing, context) => {
+        if (config.onTypingChange) {
+          await config.onTypingChange(typing);
+          return;
+        }
+        if (!config.url) {
+          return;
+        }
+        const f = config.fetchFn ?? globalThis.fetch;
+        if (typeof f !== "function") {
+          return;
+        }
+        const resolvedHeaders =
+          typeof config.headers === "function"
+            ? config.headers()
+            : (config.headers ?? {});
+        await f(config.url, {
+          method: "POST",
+          credentials: config.credentials,
+          signal: context?.signal,
+          headers: {
+            "Content-Type": "application/json",
+            ...resolvedHeaders,
+          },
+          body: JSON.stringify({
+            ...(config.channelId ? { channelId: config.channelId } : {}),
+            typing,
+          }),
+        });
+      },
+      { throttleMs, idleStopMs },
+    );
+
+    return { broadcaster, config };
+  }, [channelId, url, throttleMs, idleStopMs]);
+
+  const { broadcaster } = broadcasterBundle;
+
+  // Update callbacks/headers on the active broadcaster ONLY inside an effect
+  // (after any previous broadcaster's cleanup has already executed).
+  useEffect(() => {
+    broadcasterBundle.config.onTypingChange = onTypingChange;
+    broadcasterBundle.config.headers = headers;
+    broadcasterBundle.config.credentials = credentials;
+    broadcasterBundle.config.fetchFn = fetchFn;
+  }, [broadcasterBundle, onTypingChange, headers, credentials, fetchFn]);
+
+  useEffect(() => {
+    if (!enabled) {
+      broadcaster.stop();
+    }
+  }, [enabled, broadcaster]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof document === "undefined") {
@@ -175,12 +232,43 @@ export function useTypingIndicator(
     broadcaster.stop();
   }, [broadcaster]);
 
-  const pushTyper = useCallback((entry: TypingEntry) => {
-    setInternalTypers((previous) => {
-      const filtered = previous.filter((item) => item.userId !== entry.userId);
-      return [...filtered, entry];
-    });
-  }, []);
+  const stampEntryIfNeeded = useCallback(
+    (entry: TypingEntry, nowMs: number): TypingEntry => {
+      if (getTyperExpiryMs(entry, ttlMs) !== null) {
+        return entry;
+      }
+      return { ...entry, expiresAt: nowMs + ttlMs };
+    },
+    [ttlMs],
+  );
+
+  const setTypers = useCallback(
+    (entries: TypingEntry[]) => {
+      const nowMs = Date.now();
+      const stamped = entries.map((entry) => stampEntryIfNeeded(entry, nowMs));
+      setInternalState({ channelId, entries: stamped });
+    },
+    [channelId, stampEntryIfNeeded],
+  );
+
+  const pushTyper = useCallback(
+    (entry: TypingEntry) => {
+      const nowMs = Date.now();
+      const stamped = stampEntryIfNeeded(entry, nowMs);
+      setInternalState((previous) => {
+        const base = previous.channelId === channelId ? previous.entries : [];
+        const filtered = base.filter((item) => {
+          if (item.userId === stamped.userId) {
+            return false;
+          }
+          const expiry = getTyperExpiryMs(item, ttlMs);
+          return expiry === null || expiry > nowMs;
+        });
+        return { channelId, entries: [...filtered, stamped] };
+      });
+    },
+    [channelId, stampEntryIfNeeded, ttlMs],
+  );
 
   const allExcluded = useMemo(() => {
     const ids: string[] = [];
@@ -193,35 +281,81 @@ export function useTypingIndicator(
     return ids;
   }, [currentUserId, excludeUserIds]);
 
-  const sourceTypers = incomingTypers ?? internalTypers;
+  const nowMs = Date.now();
+  const rawSourceTypers = incomingTypers ?? internalTypers;
 
-  const activeTypers = pruneExpiredTypers(sourceTypers, {
-    now: Date.now(),
+  // Assign and preserve stable receipt deadlines for timestamp-less controlled entries.
+  const presentUserIds = new Set<string>();
+  const normalizedSourceTypers: TypingEntry[] = rawSourceTypers.map((entry) => {
+    if (!entry || !entry.userId) {
+      return entry;
+    }
+    presentUserIds.add(entry.userId);
+    const explicitExpiry = getTyperExpiryMs(entry, ttlMs);
+    if (explicitExpiry !== null) {
+      syntheticExpiryRef.current.map.delete(entry.userId);
+      return entry;
+    }
+    let synthetic = syntheticExpiryRef.current.map.get(entry.userId);
+    if (synthetic === undefined) {
+      synthetic = nowMs + ttlMs;
+      syntheticExpiryRef.current.map.set(entry.userId, synthetic);
+    }
+    return { ...entry, expiresAt: synthetic };
+  });
+
+  // Remove synthetic deadlines only when the user is no longer present in the input.
+  for (const userId of Array.from(syntheticExpiryRef.current.map.keys())) {
+    if (!presentUserIds.has(userId)) {
+      syntheticExpiryRef.current.map.delete(userId);
+    }
+  }
+
+  const activeTypers = pruneExpiredTypers(normalizedSourceTypers, {
+    now: nowMs,
     ttlMs,
     excludeUserIds: allExcluded,
   });
 
-  // Schedule a single timer for the earliest expiring active typer.
+  // Schedule a single clamped timer for the earliest expiring active typer,
+  // and physically prune expired uncontrolled entries when it fires.
   useEffect(() => {
     if (activeTypers.length === 0) {
       return;
     }
-    const nowMs = Date.now();
+    const currentNow = Date.now();
     let soonestDelay = Number.POSITIVE_INFINITY;
     for (const entry of activeTypers) {
       const expiry = getTyperExpiryMs(entry, ttlMs);
       if (expiry !== null) {
-        soonestDelay = Math.min(soonestDelay, Math.max(0, expiry - nowMs));
+        soonestDelay = Math.min(soonestDelay, Math.max(0, expiry - currentNow));
       }
     }
     if (!Number.isFinite(soonestDelay)) {
       return;
     }
+    const delay = Math.min(MAX_TIMEOUT_MS, soonestDelay + 10);
     const timer = setTimeout(() => {
+      if (incomingTypers === undefined) {
+        const pruneNow = Date.now();
+        setInternalState((prev) => {
+          if (prev.channelId !== channelId) {
+            return prev;
+          }
+          const remaining = prev.entries.filter((item) => {
+            const expiry = getTyperExpiryMs(item, ttlMs);
+            return expiry === null || expiry > pruneNow;
+          });
+          if (remaining.length === prev.entries.length) {
+            return prev;
+          }
+          return { channelId, entries: remaining };
+        });
+      }
       setTick((value) => value + 1);
-    }, soonestDelay + 10);
+    }, delay);
     return () => clearTimeout(timer);
-  }, [activeTypers, ttlMs]);
+  }, [activeTypers, ttlMs, incomingTypers, channelId]);
 
   const activeNames = activeTypers.map(
     (entry) => entry.userName?.trim() || entry.userId,
@@ -235,7 +369,7 @@ export function useTypingIndicator(
     text,
     notifyTyping,
     stopTyping,
-    setTypers: setInternalTypers,
+    setTypers,
     pushTyper,
   };
 }

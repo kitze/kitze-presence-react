@@ -127,17 +127,36 @@ function compareMembers(a: PresenceMember, b: PresenceMember): number {
   );
 }
 
-function sameMember(a: PresenceMember, b: PresenceMember): boolean {
-  return (
-    a.id === b.id &&
-    a.name === b.name &&
-    a.status === b.status &&
-    a.isMobile === b.isMobile &&
-    a.username === b.username &&
-    a.image === b.image &&
-    a.avatarImageUrl === b.avatarImageUrl &&
-    a.gravatarUrl === b.gravatarUrl
-  );
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  if (a instanceof Date && b instanceof Date) {
+    return Object.is(a.getTime(), b.getTime());
+  }
+  return false;
+}
+
+function sameShallowRecord(a: object, b: object): boolean {
+  if (Object.is(a, b)) {
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA);
+  const keysB = Object.keys(recB);
+  if (keysA.length !== keysB.length) {
+    return false;
+  }
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) {
+      return false;
+    }
+    if (!valuesEqual(recA[key], recB[key])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -145,9 +164,17 @@ function sameMember(a: PresenceMember, b: PresenceMember): boolean {
  * snapshot so React consumers keep referential equality when nothing changed.
  */
 export function mergePresenceSnapshot<T extends PresenceMember>(
+  previous: T[],
+  incoming: readonly T[],
+): T[];
+export function mergePresenceSnapshot<T extends PresenceMember>(
   previous: readonly T[],
   incoming: readonly T[],
-): T[] {
+): readonly T[];
+export function mergePresenceSnapshot<T extends PresenceMember>(
+  previous: readonly T[],
+  incoming: readonly T[],
+): readonly T[] {
   const byId = new Map<string, T>();
   for (const member of incoming) {
     if (!member || !member.id) {
@@ -162,10 +189,10 @@ export function mergePresenceSnapshot<T extends PresenceMember>(
     previous.length === sorted.length &&
     previous.every((prevMember, index) => {
       const nextMember = sorted[index];
-      return nextMember !== undefined && sameMember(prevMember, nextMember);
+      return nextMember !== undefined && sameShallowRecord(prevMember, nextMember);
     })
   ) {
-    return previous as T[];
+    return previous;
   }
 
   return sorted;
@@ -175,9 +202,17 @@ export function mergePresenceSnapshot<T extends PresenceMember>(
  * Stabilizes compact presence entry arrays (`{ id, status, isMobile }`).
  */
 export function stabilizePresenceEntries<T extends PresenceEntry>(
+  previous: T[],
+  incoming: readonly T[],
+): T[];
+export function stabilizePresenceEntries<T extends PresenceEntry>(
   previous: readonly T[],
   incoming: readonly T[],
-): T[] {
+): readonly T[];
+export function stabilizePresenceEntries<T extends PresenceEntry>(
+  previous: readonly T[],
+  incoming: readonly T[],
+): readonly T[] {
   const byId = new Map<string, T>();
   for (const entry of incoming) {
     if (!entry || !entry.id) {
@@ -193,15 +228,10 @@ export function stabilizePresenceEntries<T extends PresenceEntry>(
     previous.length === sorted.length &&
     previous.every((prev, index) => {
       const next = sorted[index];
-      return (
-        next !== undefined &&
-        prev.id === next.id &&
-        prev.status === next.status &&
-        prev.isMobile === next.isMobile
-      );
+      return next !== undefined && sameShallowRecord(prev, next);
     })
   ) {
-    return previous as T[];
+    return previous;
   }
   return sorted;
 }
@@ -287,18 +317,23 @@ export function formatTypingIndicatorText(
     return trimmed && trimmed.length > 0 ? trimmed : fallbackName;
   });
 
+  const limit =
+    typeof maxNames === "number" && Number.isFinite(maxNames)
+      ? Math.max(1, Math.floor(maxNames))
+      : 3;
+
   if (names.length === 1) {
     return `${names[0]} is typing...`;
   }
-  if (names.length === 2) {
+  if (names.length === 2 && limit >= 2) {
     return `${names[0]} and ${names[1]} are typing...`;
   }
-  if (names.length <= maxNames) {
+  if (names.length <= limit) {
     const head = names.slice(0, -1).join(", ");
     const tail = names[names.length - 1];
     return `${head}, and ${tail} are typing...`;
   }
-  const visibleCount = Math.max(1, maxNames - 1);
+  const visibleCount = Math.max(1, limit - 1);
   const shown = names.slice(0, visibleCount).join(", ");
   const remaining = names.length - visibleCount;
   return `${shown}, and ${remaining} ${remaining === 1 ? "other" : "others"} are typing...`;
@@ -348,8 +383,11 @@ export function buildPresenceStreamUrl(
   if (queryParts.length === 0) {
     return baseUrl;
   }
-  const separator = baseUrl.includes("?") ? "&" : "?";
-  return `${baseUrl}${separator}${queryParts.join("&")}`;
+  const hashIndex = baseUrl.indexOf("#");
+  const base = hashIndex < 0 ? baseUrl : baseUrl.slice(0, hashIndex);
+  const hash = hashIndex < 0 ? "" : baseUrl.slice(hashIndex);
+  const separator = base.includes("?") ? "&" : "?";
+  return `${base}${separator}${queryParts.join("&")}${hash}`;
 }
 
 export interface TypingBroadcaster {
@@ -357,37 +395,96 @@ export interface TypingBroadcaster {
   stop: () => void;
 }
 
+export interface TypingBroadcasterOptions {
+  throttleMs?: number;
+  idleStopMs?: number;
+  /** Maximum time in ms to wait for a single send call before unblocking queued updates. Default: `10000`. */
+  requestTimeoutMs?: number;
+}
+
 /**
  * Serialized, throttled typing broadcaster. Ensures an older `typing: true`
- * network request cannot resolve after a subsequent `typing: false`.
+ * network request cannot resolve after a subsequent `typing: false`, while
+ * coalescing pending updates and recovering from stalled senders.
  */
 export function createTypingBroadcaster(
-  send: (typing: boolean) => Promise<unknown> | unknown,
-  options: {
-    throttleMs?: number;
-    idleStopMs?: number;
-  } = {},
+  send: (
+    typing: boolean,
+    context?: { signal: AbortSignal },
+  ) => Promise<unknown> | unknown,
+  options: TypingBroadcasterOptions = {},
 ): TypingBroadcaster {
   const {
     throttleMs = TYPING_THROTTLE_MS,
     idleStopMs = TYPING_IDLE_STOP_MS,
+    requestTimeoutMs = 10_000,
   } = options;
 
   let active = false;
   let throttleTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  let pending: Promise<void> = Promise.resolve();
+  let inFlight = false;
+  let inFlightValue: boolean | null = null;
+  let queuedValue: boolean | null = null;
+  let activeController: AbortController | null = null;
+
+  const runSend = async (typing: boolean) => {
+    const controller = new AbortController();
+    activeController = controller;
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const result = send(typing, { signal: controller.signal });
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        if (requestTimeoutMs > 0 && Number.isFinite(requestTimeoutMs)) {
+          await Promise.race([
+            Promise.resolve(result).catch(() => {}),
+            new Promise<void>((resolve) => {
+              timeoutHandle = setTimeout(() => {
+                controller.abort();
+                resolve();
+              }, requestTimeoutMs);
+            }),
+          ]);
+        } else {
+          await result;
+        }
+      }
+    } catch {
+      // Typing indicators are best-effort; server TTL cleans up stale state.
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+      if (activeController === controller) {
+        activeController = null;
+      }
+    }
+  };
+
+  const drain = async () => {
+    while (queuedValue !== null) {
+      const next = queuedValue;
+      queuedValue = null;
+      inFlightValue = next;
+      await runSend(next);
+      inFlightValue = null;
+    }
+    inFlight = false;
+  };
 
   const publish = (typing: boolean) => {
-    const previous = pending;
-    pending = (async () => {
-      await previous;
-      try {
-        await send(typing);
-      } catch {
-        // Typing indicators are best-effort; server TTL cleans up stale state.
+    if (inFlight) {
+      queuedValue = typing;
+      // If stopping while a start request is stalled, abort the in-flight start.
+      if (!typing && inFlightValue === true && activeController) {
+        activeController.abort();
       }
-    })();
+      return;
+    }
+    inFlight = true;
+    queuedValue = typing;
+    void drain();
   };
 
   const stop = () => {
